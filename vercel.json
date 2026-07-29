@@ -1,0 +1,20 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "crons": [
+    {
+      "path": "/api/cron/maintenance",
+      "schedule": "0 3 * * *"
+    }
+  ],
+  "functions": {
+    "src/app/api/preview/resume/route.ts": {
+      "maxDuration": 30
+    },
+    "src/app/api/resume/[id]/export/route.ts": {
+      "maxDuration": 30
+    },
+    "src/app/api/ai/cover-letter/route.ts": {
+      "maxDuration": 60
+    }
+  }
+}

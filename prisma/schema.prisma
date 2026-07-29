@@ -1,0 +1,560 @@
+// CareerForge — data model
+// Money is always stored as an integer in the currency's smallest unit
+// (INR = paise, USD = cents) because Razorpay transacts in smallest units
+// and floats cannot represent currency exactly.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum Currency {
+  INR
+  USD
+}
+
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  emailVerified DateTime?
+  name         String?
+  passwordHash String?
+  image        String?
+  role         Role      @default(USER)
+
+  // Drives which currency the pricing page defaults to.
+  countryCode       String?
+  preferredCurrency Currency?
+
+  // Denormalised running balance. The authoritative history is CreditLedger;
+  // both are written in the same transaction.
+  aiCredits Int @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sessions           Session[]
+  verificationTokens VerificationToken[]
+  subscriptions      Subscription[]
+  orders             Order[]
+  entitlements       Entitlement[]
+  resumes            Resume[]
+  coverLetters       CoverLetter[]
+  portfolios         PortfolioSite[]
+  creditLedger       CreditLedger[]
+  creditGrants       CreditGrant[]
+  downloadTokens     DownloadToken[]
+  downloadLogs       DownloadLog[]
+
+  @@index([createdAt])
+}
+
+/// Server-side sessions. Storing only a hash means a database leak does not
+/// hand out live sessions, and rows can be deleted to revoke access the moment
+/// a subscription lapses or a password changes.
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  expiresAt DateTime
+  userAgent String?
+  ip        String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+enum TokenPurpose {
+  EMAIL_VERIFY
+  PASSWORD_RESET
+}
+
+model VerificationToken {
+  id         String       @id @default(cuid())
+  tokenHash  String       @unique
+  userId     String
+  purpose    TokenPurpose
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime     @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose])
+}
+
+// ---------------------------------------------------------------------------
+// Plans and subscriptions
+// ---------------------------------------------------------------------------
+
+enum BillingInterval {
+  MONTHLY
+  YEARLY
+}
+
+/// Mirrors Razorpay's subscription state machine so webhook payloads map
+/// across without translation.
+enum SubscriptionStatus {
+  CREATED
+  AUTHENTICATED
+  ACTIVE
+  PENDING
+  HALTED
+  CANCELLED
+  COMPLETED
+  EXPIRED
+  PAUSED
+}
+
+model Plan {
+  id      String @id @default(cuid())
+  slug    String @unique
+  name    String
+  tagline String
+
+  /// Ordered access level. Feature gates compare with >=, so inserting a new
+  /// plan between existing ones only needs a renumber, not a code change.
+  tier Int @unique
+
+  priceInrMonthly Int
+  priceInrYearly  Int
+  priceUsdMonthly Int
+  priceUsdYearly  Int
+
+  // Razorpay plan ids are created per currency+interval combination.
+  rzpPlanIdInrMonthly String?
+  rzpPlanIdInrYearly  String?
+  rzpPlanIdUsdMonthly String?
+  rzpPlanIdUsdYearly  String?
+
+  // Quotas enforced by the entitlement engine. -1 means unlimited.
+  aiCreditsMonthly     Int @default(0)
+  resumeExportsMonthly Int @default(0)
+  maxResumes           Int @default(1)
+  maxPortfolios        Int @default(0)
+
+  allowsPremiumTemplates Boolean @default(false)
+  allowsCustomDomain     Boolean @default(false)
+  removesWatermark       Boolean @default(false)
+  storeDiscountPercent   Int     @default(0)
+
+  /// Marketing bullet points, rendered on the pricing page.
+  highlights Json @default("[]")
+
+  isActive  Boolean @default(true)
+  isFeatured Boolean @default(false)
+  sortOrder Int     @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  subscriptions Subscription[]
+
+  @@index([isActive, sortOrder])
+}
+
+model Subscription {
+  id     String @id @default(cuid())
+  userId String
+  planId String
+
+  status   SubscriptionStatus @default(CREATED)
+  currency Currency
+  interval BillingInterval
+
+  rzpSubscriptionId String? @unique
+  rzpCustomerId     String?
+  shortUrl          String?
+
+  currentPeriodStart DateTime?
+  currentPeriodEnd   DateTime?
+  cancelAtPeriodEnd  Boolean   @default(false)
+  cancelledAt        DateTime?
+  endedAt            DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  plan Plan @relation(fields: [planId], references: [id])
+
+  @@index([userId, status])
+  @@index([currentPeriodEnd])
+}
+
+// ---------------------------------------------------------------------------
+// Digital product catalogue
+// ---------------------------------------------------------------------------
+
+enum ProductCategory {
+  EBOOK
+  RESUME_PACK
+  NOTION_TEMPLATE
+  INTERVIEW_KIT
+  SPREADSHEET
+  UI_KIT
+  CONTRACT_PACK
+  BUNDLE
+}
+
+model Product {
+  id          String          @id @default(cuid())
+  slug        String          @unique
+  title       String
+  subtitle    String?
+  description String
+  category    ProductCategory
+
+  priceInr     Int
+  priceUsd     Int
+  compareAtInr Int?
+  compareAtUsd Int?
+
+  coverImage    String?
+  previewImages Json    @default("[]")
+  highlights    Json    @default("[]")
+
+  /// Object-storage key in the private bucket. Never exposed to the client;
+  /// downloads always go through a signed, single-use token.
+  fileKey       String?
+  fileName      String?
+  fileSizeBytes Int?
+
+  /// When set, subscribers at this tier or above receive the product without
+  /// a separate purchase.
+  includedInTier Int?
+
+  isActive   Boolean @default(true)
+  isFeatured Boolean @default(false)
+  sortOrder  Int     @default(0)
+  salesCount Int     @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orderItems     OrderItem[]
+  entitlements   Entitlement[]
+  downloadTokens DownloadToken[]
+  downloadLogs   DownloadLog[]
+
+  @@index([isActive, category])
+  @@index([isActive, isFeatured])
+}
+
+// ---------------------------------------------------------------------------
+// One-time orders
+// ---------------------------------------------------------------------------
+
+enum OrderStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+}
+
+model Order {
+  id          String      @id @default(cuid())
+  orderNumber String      @unique
+  userId      String
+  status      OrderStatus @default(PENDING)
+  currency    Currency
+
+  subtotal Int
+  discount Int @default(0)
+  total    Int
+
+  rzpOrderId   String? @unique
+  rzpPaymentId String?
+  couponCode   String?
+
+  paidAt    DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  user  User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items OrderItem[]
+
+  @@index([userId, status])
+  @@index([createdAt])
+}
+
+model OrderItem {
+  id        String @id @default(cuid())
+  orderId   String
+  productId String
+
+  /// Price and title are snapshotted so historical invoices stay correct when
+  /// the catalogue changes.
+  titleSnapshot String
+  unitPrice     Int
+  quantity      Int    @default(1)
+
+  order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id])
+
+  @@index([orderId])
+}
+
+// ---------------------------------------------------------------------------
+// Ownership
+// ---------------------------------------------------------------------------
+
+enum EntitlementSource {
+  PURCHASE
+  SUBSCRIPTION
+  MANUAL
+  PROMO
+}
+
+/// Product ownership only. Feature and quota access is derived live from the
+/// active subscription's plan rather than being copied here, so a lapsed
+/// subscription cannot leave stale access rows behind.
+model Entitlement {
+  id        String            @id @default(cuid())
+  userId    String
+  productId String
+  source    EntitlementSource
+  orderId   String?
+  grantedAt DateTime          @default(now())
+  revokedAt DateTime?
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, productId])
+  @@index([userId])
+}
+
+// ---------------------------------------------------------------------------
+// Secure downloads
+// ---------------------------------------------------------------------------
+
+/// Single-use, short-lived download grant. The raw token goes to the user in a
+/// URL; only its hash is stored, so the table cannot be used to mint downloads.
+model DownloadToken {
+  id         String    @id @default(cuid())
+  tokenHash  String    @unique
+  userId     String
+  productId  String
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([userId, productId])
+  @@index([expiresAt])
+}
+
+model DownloadLog {
+  id        String   @id @default(cuid())
+  userId    String
+  productId String
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([productId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// AI credits
+// ---------------------------------------------------------------------------
+
+model CreditLedger {
+  id           String   @id @default(cuid())
+  userId       String
+  delta        Int
+  reason       String
+  balanceAfter Int
+  createdAt    DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+/// One row per user per billing period. The unique constraint is what makes
+/// the monthly credit top-up idempotent under concurrent requests.
+model CreditGrant {
+  id        String   @id @default(cuid())
+  userId    String
+  periodKey String
+  amount    Int
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, periodKey])
+}
+
+// ---------------------------------------------------------------------------
+// Resume builder
+// ---------------------------------------------------------------------------
+
+model Resume {
+  id         String  @id @default(cuid())
+  userId     String
+  title      String  @default("Untitled resume")
+  templateId String  @default("aurora")
+  accentColor String @default("#4f46e5")
+  fontFamily String  @default("inter")
+
+  /// Validated against the ResumeData zod schema on every write.
+  data Json
+
+  isArchived  Boolean   @default(false)
+  lastExportedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isArchived])
+}
+
+/// Counts paid exports per billing period so the plan's export quota can be
+/// enforced without scanning an unbounded log.
+model ExportUsage {
+  id        String   @id @default(cuid())
+  userId    String
+  periodKey String
+  count     Int      @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, periodKey])
+}
+
+// ---------------------------------------------------------------------------
+// AI cover letters
+// ---------------------------------------------------------------------------
+
+model CoverLetter {
+  id             String @id @default(cuid())
+  userId         String
+  jobTitle       String
+  company        String
+  jobDescription String
+  content        String
+
+  matchScore    Int?
+  matchAnalysis Json?
+  creditsUsed   Int    @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Portfolio sites
+// ---------------------------------------------------------------------------
+
+model PortfolioSite {
+  id           String  @id @default(cuid())
+  userId       String
+  subdomain    String  @unique
+  customDomain String? @unique
+  theme        String  @default("minimal")
+
+  data Json
+
+  isPublished Boolean   @default(false)
+  publishedAt DateTime?
+  viewCount   Int       @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ---------------------------------------------------------------------------
+// Promotions
+// ---------------------------------------------------------------------------
+
+enum DiscountType {
+  PERCENT
+  FLAT
+}
+
+model Coupon {
+  id             String       @id @default(cuid())
+  code           String       @unique
+  type           DiscountType
+  value          Int
+  /// Required for FLAT coupons; a flat discount is meaningless without knowing
+  /// which currency the amount is denominated in.
+  currency       Currency?
+  minSubtotal    Int?
+  maxRedemptions Int?
+  redemptions    Int          @default(0)
+  expiresAt      DateTime?
+  isActive       Boolean      @default(true)
+
+  createdAt DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Infrastructure
+// ---------------------------------------------------------------------------
+
+enum WebhookStatus {
+  RECEIVED
+  PROCESSED
+  FAILED
+  SKIPPED
+}
+
+/// Razorpay retries webhooks. The unique event id makes replays a no-op
+/// instead of granting a subscription twice.
+model WebhookEvent {
+  id          String        @id @default(cuid())
+  provider    String        @default("razorpay")
+  eventId     String        @unique
+  eventType   String
+  payload     Json
+  status      WebhookStatus @default(RECEIVED)
+  error       String?
+  processedAt DateTime?
+  createdAt   DateTime      @default(now())
+
+  @@index([eventType, createdAt])
+}
+
+/// Fixed-window rate limiting. Backed by the database so it works on serverless
+/// without another managed service in the stack.
+model RateLimit {
+  key       String   @id
+  count     Int      @default(0)
+  resetAt   DateTime
+  updatedAt DateTime @updatedAt
+
+  @@index([resetAt])
+}
